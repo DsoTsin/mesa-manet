@@ -179,7 +179,7 @@ impl Channel {
         let identity = device.adapter().identity();
         if identity.vendor_id == 0x10de
             && identity.driver_version
-                == crate::nvidia::Nvgl61692Layout::DRIVER_VERSION
+                == crate::native::Nvgl61692Abi::DRIVER_VERSION
         {
             data.read_u64(offset).unwrap_or(0)
         } else {
@@ -200,7 +200,7 @@ impl Channel {
         let identity = self.device.adapter().identity();
         if identity.vendor_id != 0x10de
             || identity.driver_version
-                != crate::nvidia::Nvgl61692Layout::DRIVER_VERSION
+                != crate::native::Nvgl61692Abi::DRIVER_VERSION
         {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -211,7 +211,7 @@ impl Channel {
             ChannelHandle::Virtual(context)
             | ChannelHandle::Hardware { context, .. } => context,
         };
-        let mut data = crate::nvidia::Nvgl61692Layout::channel_info_request()?;
+        let mut data = crate::nvidia::NvidiaWddmLayout::channel_info_request()?;
         let mut request = D3DKMT_ESCAPE {
             hAdapter: self.device.adapter().handle(),
             hDevice: self.device.0.handle,
@@ -352,7 +352,7 @@ impl Channel {
                     reflected_sked_address: Self::cached_reflected_sked_address(
                         device,
                         &payload.private,
-                        crate::nvidia::Nvgl61692Layout::CONTEXT_REFLECTED_SKED_OFFSET,
+                        crate::nvidia::NvidiaWddmLayout::CONTEXT_REFLECTED_SKED_OFFSET,
                     ),
                 })
             }
@@ -421,7 +421,7 @@ impl Channel {
                 channel.reflected_sked_address = Self::cached_reflected_sked_address(
                     device,
                     &private,
-                    crate::nvidia::Nvgl61692Layout::HARDWARE_QUEUE_REFLECTED_SKED_OFFSET,
+                    crate::nvidia::NvidiaWddmLayout::HARDWARE_QUEUE_REFLECTED_SKED_OFFSET,
                 );
                 if queue.hHwQueueProgressFence == 0
                     || queue.HwQueueProgressFenceCPUVirtualAddress.is_null()

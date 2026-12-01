@@ -1,16 +1,18 @@
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use nvkmd_wddm::native::Adapter;
-    use nvkmd_wddm::nvidia::Nvgl61692Layout;
+    use nvkmd_wddm::nvidia::NvidiaWddmLayout;
     let output = std::env::args().nth(1);
     let adapter = Adapter::enumerate()?
         .into_iter()
         .find(|a| a.identity().vendor_id == 0x10de)
         .ok_or("NVIDIA adapter missing")?;
-    if adapter.identity().driver_version != Nvgl61692Layout::DRIVER_VERSION {
+    if adapter.identity().driver_version
+        != nvkmd_wddm::native::Nvgl61692Abi::DRIVER_VERSION
+    {
         return Err("driver profile mismatch".into());
     }
-    let mut data = Nvgl61692Layout::query_request()?;
+    let mut data = NvidiaWddmLayout::query_request()?;
     unsafe {
         adapter.query_private(&mut data)?;
     }

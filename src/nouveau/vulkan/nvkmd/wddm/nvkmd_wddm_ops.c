@@ -2,10 +2,14 @@
 #include "util/cnd_monotonic.h"
 #include "util/os_time.h"
 #include "util/u_math.h"
+#include "util/u_debug.h"
 #include "vk_sync.h"
+#include "nvidia/hwref/turing/tu102/dev_mmu.h"
 
 #include <stdlib.h>
 #include <string.h>
+
+#define WDDM_LOCAL_PAGE_SIZE_B (64 * 1024)
 
 struct wddm_pdev {
    struct nvkmd_pdev base;
@@ -396,7 +400,8 @@ wddm_alloc_va(struct nvkmd_dev *base, struct vk_object_base *log_obj,
               enum nvkmd_va_flags flags, uint8_t kind, uint64_t size,
               uint64_t alignment, uint64_t fixed, struct nvkmd_va **out)
 {
-   if ((kind != 0 && kind != 6) ||
+   if ((kind != 0 && kind != NV_MMU_PTE_KIND_GENERIC_MEMORY &&
+        kind != NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE) ||
        (flags & (NVKMD_VA_SPARSE | NVKMD_VA_REPLAY)))
       return VK_ERROR_FEATURE_NOT_PRESENT;
    struct wddm_dev *dev = (struct wddm_dev *)base;
@@ -469,7 +474,7 @@ static VkResult
 wddm_wrap_memory(struct nvkmd_dev *base, struct vk_object_base *log_obj,
                  struct nvkmd_wddm_memory *owned, uint64_t size,
                  uint64_t alignment, enum nvkmd_mem_flags flags,
-                 struct nvkmd_mem **out)
+                 uint8_t kind, struct nvkmd_mem **out)
 {
    struct wddm_mem *mem = calloc(1, sizeof(*mem));
    if (!mem) {
@@ -481,7 +486,7 @@ wddm_wrap_memory(struct nvkmd_dev *base, struct vk_object_base *log_obj,
       flags, size, base->pdev->bind_align_B);
    const enum nvkmd_va_flags va_flags =
       (flags & NVKMD_MEM_GART) ? NVKMD_VA_GART : 0;
-   VkResult result = wddm_alloc_va(base, log_obj, va_flags, 0, size,
+   VkResult result = wddm_alloc_va(base, log_obj, va_flags, kind, size,
                                   alignment, 0, &mem->base.va);
    if (result != VK_SUCCESS)
       goto fail_native;
@@ -506,7 +511,7 @@ nvkmd_wddm_wrap_memory(struct nvkmd_dev *base,
 {
    VkResult result = wddm_wrap_memory(base, NULL, owned, size,
       base->pdev->bind_align_B,
-      NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP | NVKMD_MEM_COHERENT, out);
+      NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP | NVKMD_MEM_COHERENT, 0, out);
    if (result == VK_SUCCESS) {
       simple_mtx_lock(&base->mems_mutex);
       list_addtail(&(*out)->link, &base->mems);
@@ -530,8 +535,8 @@ wddm_alloc_mem(struct nvkmd_dev *base, struct vk_object_base *log_obj,
                       !(flags & NVKMD_MEM_CAN_MAP) &&
                       base->pdev->dev_info.vram_size_B > 0;
    if (local)
-      alignment = MAX2(alignment, 65536);
-   size = align64(size, local ? 65536 : base->pdev->bind_align_B);
+      alignment = MAX2(alignment, WDDM_LOCAL_PAGE_SIZE_B);
+   size = align64(size, local ? WDDM_LOCAL_PAGE_SIZE_B : base->pdev->bind_align_B);
    VkResult result;
    if (local) {
       result = nvkmd_wddm_nvidia_local_memory_create(
@@ -544,11 +549,48 @@ wddm_alloc_mem(struct nvkmd_dev *base, struct vk_object_base *log_obj,
    }
    if (result != VK_SUCCESS)
       return result;
-   if (kind != 6) {
+   if (kind != NV_MMU_PTE_KIND_GENERIC_MEMORY) {
       nvkmd_wddm_memory_destroy(native);
       return VK_ERROR_FEATURE_NOT_PRESENT;
    }
-   return wddm_wrap_memory(base, log_obj, native, size, alignment, flags, out);
+   return wddm_wrap_memory(base, log_obj, native, size, alignment, flags, 0, out);
+}
+
+static VkResult
+wddm_alloc_tiled_mem(struct nvkmd_dev *base, struct vk_object_base *log_obj,
+                     uint64_t size, uint64_t alignment, uint8_t kind,
+                     uint16_t tile_mode, enum nvkmd_mem_flags flags,
+                     struct nvkmd_mem **out)
+{
+   if (kind == 0 || kind == NV_MMU_PTE_KIND_GENERIC_MEMORY)
+      return wddm_alloc_mem(base, log_obj, size, alignment, flags, out);
+   if (kind == NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE &&
+       ((flags & NVKMD_MEM_CAN_MAP) || !(flags & NVKMD_MEM_VRAM)))
+      return wddm_alloc_mem(base, log_obj, size, alignment, flags, out);
+   if (kind != NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE ||
+       !base->pdev->kmd_info.has_compression ||
+       !(flags & NVKMD_MEM_VRAM) ||
+       (flags & (NVKMD_MEM_CAN_MAP | NVKMD_MEM_SHARED)))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   alignment = MAX2(alignment, WDDM_LOCAL_PAGE_SIZE_B);
+   size = align64(size, alignment);
+   struct nvkmd_wddm_memory *native;
+   uint32_t reply_kind = 0;
+   VkResult result = nvkmd_wddm_nvidia_tiled_memory_create(
+      ((struct wddm_dev *)base)->native, size, alignment, kind,
+      tile_mode, &native, &reply_kind);
+   if (result != VK_SUCCESS)
+      return result;
+   if (reply_kind != kind) {
+      nvkmd_wddm_memory_destroy(native);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   if (debug_get_bool_option("NVK_WDDM_AUX_TRACE", false))
+      fprintf(stderr, "NVK_WDDM_AUX compressed_allocation size=%llu align=%llu kind=%u tile_mode=0x%x\n",
+              (unsigned long long)size, (unsigned long long)alignment,
+              reply_kind, tile_mode);
+   return wddm_wrap_memory(base, log_obj, native, size, alignment,
+                            flags, kind, out);
 }
 
 static VkResult
@@ -799,6 +841,7 @@ static const struct nvkmd_dev_ops wddm_dev_ops = {
    .destroy = wddm_dev_destroy,
    .get_gpu_timestamp = wddm_dev_get_gpu_timestamp,
    .alloc_mem = wddm_alloc_mem, .alloc_va = wddm_alloc_va,
+   .alloc_tiled_mem = wddm_alloc_tiled_mem,
    .create_ctx = wddm_create_ctx,
 };
 
@@ -855,7 +898,7 @@ nvkmd_wddm_create_pdev(const struct nvkmd_wddm_adapter_info *adapter,
    struct nvkmd_wddm_memory *local_probe = NULL;
    uint32_t local_kind;
    const bool has_local_memory =
-      nvkmd_wddm_nvidia_local_memory_create(probe, 65536, &local_probe,
+      nvkmd_wddm_nvidia_local_memory_create(probe, WDDM_LOCAL_PAGE_SIZE_B, &local_probe,
                                             &local_kind) == VK_SUCCESS;
    nvkmd_wddm_memory_destroy(local_probe);
    nvkmd_wddm_device_destroy(probe);
@@ -876,6 +919,9 @@ nvkmd_wddm_create_pdev(const struct nvkmd_wddm_adapter_info *adapter,
    pdev->base.kmd_info.has_prebound_engines = true;
    pdev->base.kmd_info.has_gpu_timestamp = has_gpu_timestamp;
    pdev->base.kmd_info.has_compute_queue = true;
+   pdev->base.kmd_info.has_alloc_tiled = true;
+   pdev->base.kmd_info.has_compression = has_local_memory &&
+      debug_get_bool_option("NVK_WDDM_IMAGE_COMPRESSION", false);
    pdev->luid = adapter->luid;
    struct nv_device_info *nv = &pdev->base.dev_info;
    nv->type = NV_DEVICE_TYPE_DIS;
@@ -892,6 +938,32 @@ nvkmd_wddm_create_pdev(const struct nvkmd_wddm_adapter_info *adapter,
    nv->cls_eng3d = info.cls_eng3d;
    nv->cls_compute = info.cls_compute;
    nv->cls_gpfifo = info.cls_gpfifo;
+   if ((info.valid_fields & NVKMD_WDDM_INFO_ZCULL) &&
+       debug_get_bool_option("NVK_WDDM_ZCULL", false)) {
+      const struct nvkmd_wddm_zcull_info *zcull = &info.zcull_info;
+      nv->zcull_info = (struct nv_zcull_device_info) {
+         .width_align_pixels = zcull->width_align_pixels,
+         .height_align_pixels = zcull->height_align_pixels,
+         .pixel_squares_by_aliquots = zcull->pixel_squares_by_aliquots,
+         .aliquot_total = zcull->aliquot_total,
+         .zcull_region_byte_multiplier = zcull->region_byte_multiplier,
+         .zcull_region_header_size = zcull->region_header_size,
+         .zcull_subregion_header_size = zcull->subregion_header_size,
+         .subregion_count = zcull->subregion_count,
+         .subregion_width_align_pixels = zcull->subregion_width_align_pixels,
+         .subregion_height_align_pixels = zcull->subregion_height_align_pixels,
+         .ctxsw_size = zcull->ctxsw_size,
+         .ctxsw_align = zcull->ctxsw_align,
+      };
+      nv->has_zcull_info = true;
+   }
+   if (debug_get_bool_option("NVK_WDDM_AUX_TRACE", false))
+      fprintf(stderr, "NVK_WDDM_AUX compression=%u zcull=%u align=%ux%u aliquots=%u pixel_squares=%u ctxsw=%u/%u\n",
+              pdev->base.kmd_info.has_compression,
+              nv->has_zcull_info, nv->zcull_info.width_align_pixels,
+              nv->zcull_info.height_align_pixels, nv->zcull_info.aliquot_total,
+              nv->zcull_info.pixel_squares_by_aliquots,
+              nv->zcull_info.ctxsw_size, nv->zcull_info.ctxsw_align);
    nv->nc_atom_size_B = 64;
    memcpy(nv->device_name, info.device_name, sizeof(nv->device_name));
    memcpy(nv->chipset_name, info.chipset_name, sizeof(nv->chipset_name));

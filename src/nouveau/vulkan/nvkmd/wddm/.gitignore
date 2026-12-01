@@ -4,7 +4,11 @@ evidence/
 __pycache__/
 tests/
 validation/
+!validation/
+validation/*
+!validation/vulkan_image_aux_probe/
 Cargo.lock
 *.py
+!validation/vulkan_image_aux_probe/build.py
 AGENTS.md
 CLAUDE.md

@@ -37,6 +37,21 @@ struct nvkmd_wddm_adapter_info {
    uint32_t scheduling_caps;
 };
 
+struct nvkmd_wddm_zcull_info {
+   uint32_t width_align_pixels;
+   uint32_t height_align_pixels;
+   uint32_t pixel_squares_by_aliquots;
+   uint32_t aliquot_total;
+   uint32_t region_byte_multiplier;
+   uint32_t region_header_size;
+   uint32_t subregion_header_size;
+   uint32_t subregion_count;
+   uint32_t subregion_width_align_pixels;
+   uint32_t subregion_height_align_pixels;
+   uint32_t ctxsw_size;
+   uint32_t ctxsw_align;
+};
+
 struct nvkmd_wddm_device_info {
    uint64_t valid_fields;
    uint64_t vram_size;
@@ -58,12 +73,14 @@ struct nvkmd_wddm_device_info {
    uint32_t cls_gpfifo;
    char device_name[64];
    char chipset_name[16];
+   struct nvkmd_wddm_zcull_info zcull_info;
 };
 
 #define NVKMD_WDDM_INFO_IDENTITY UINT64_C(1)
 #define NVKMD_WDDM_INFO_CLASSES UINT64_C(2)
 #define NVKMD_WDDM_INFO_TOPOLOGY UINT64_C(4)
 #define NVKMD_WDDM_INFO_MEMORY UINT64_C(8)
+#define NVKMD_WDDM_INFO_ZCULL UINT64_C(16)
 
 int32_t nvkmd_wddm_enumerate(uint32_t *count, struct nvkmd_wddm_adapter_info *adapters);
 int32_t nvkmd_wddm_device_create(struct nvkmd_wddm_luid luid, struct nvkmd_wddm_device **out);
@@ -83,6 +100,7 @@ int32_t nvkmd_wddm_device_info(const struct nvkmd_wddm_device *device, struct nv
 int32_t nvkmd_wddm_host_memory_create(struct nvkmd_wddm_device *device, uint64_t size, struct nvkmd_wddm_memory **out);
 int32_t nvkmd_wddm_nvidia_host_memory_create(const struct nvkmd_wddm_device *device, uint64_t size, struct nvkmd_wddm_memory **out, uint32_t *page_kind);
 int32_t nvkmd_wddm_nvidia_local_memory_create(const struct nvkmd_wddm_device *device, uint64_t size, struct nvkmd_wddm_memory **out, uint32_t *page_kind);
+int32_t nvkmd_wddm_nvidia_tiled_memory_create(const struct nvkmd_wddm_device *device, uint64_t size, uint64_t alignment, uint8_t pte_kind, uint16_t tile_mode, struct nvkmd_wddm_memory **out, uint32_t *page_kind);
 void nvkmd_wddm_memory_destroy(struct nvkmd_wddm_memory *memory);
 int32_t nvkmd_wddm_memory_make_resident(const struct nvkmd_wddm_memory *memory, struct nvkmd_wddm_point **out);
 int32_t nvkmd_wddm_memory_evict(struct nvkmd_wddm_memory *memory);

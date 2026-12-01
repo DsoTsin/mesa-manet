@@ -5,10 +5,24 @@ use crate::abi::{
 };
 use crate::contract::{Capabilities, MemoryRequest, Push, Scheduling};
 use crate::error::{Error, ErrorKind, Result};
-use crate::nvidia::{NodeInfo, Nvgl61692Layout, Nvgl61692Query, PrivateRecord};
+use crate::nvidia::{
+    NodeInfo, Nvgl61692Query, NvidiaWddmLayout, PrivateRecord,
+};
 use std::sync::Arc;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId};
+
+#[repr(u32)]
+enum ZcullAllocation {
+    Dedicated = 2,
+}
+
+impl NvidiaWddmLayout {
+    const HARDWARE_CONTEXT_ZCULL_OFFSET: usize = 24;
+    const VIRTUAL_CONTEXT_FLAGS_OFFSET: usize = 20;
+    const VIRTUAL_CONTEXT_GPUVA_FLAGS: u32 = 0x400c;
+    const VIRTUAL_CONTEXT_ZCULL_SHIFT: u32 = 16;
+}
 
 struct ResetEvents {
     engine: usize,
@@ -53,6 +67,8 @@ pub struct Nvgl61692Abi {
 }
 
 impl Nvgl61692Abi {
+    pub const DRIVER_VERSION: u64 = 0x0020_0000_0010_069c;
+
     pub fn new(
         adapter: &Adapter,
         query: &Nvgl61692Query,
@@ -61,7 +77,8 @@ impl Nvgl61692Abi {
     ) -> Result<Self> {
         let identity = adapter.identity();
         if identity.vendor_id != 0x10de
-            || identity.driver_version != Nvgl61692Layout::DRIVER_VERSION
+            || identity.driver_version
+                != crate::native::Nvgl61692Abi::DRIVER_VERSION
         {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -283,23 +300,31 @@ unsafe impl NvidiaAbi for Nvgl61692Abi {
         } else {
             PrivateRecord::VirtualContext
         };
-        let header = Nvgl61692Layout::expected(record);
+        let header = NvidiaWddmLayout::expected(record);
         let mut data = PrivateData::zeroed(header.size as usize)?;
         header.write(&mut data)?;
         data.write_u32(16, 3)?;
         if self.node.hardware_scheduling {
             data.write_u32(20, self.context_id)?;
-            data.write_u32(24, 1)?;
+            data.write_u32(
+                NvidiaWddmLayout::HARDWARE_CONTEXT_ZCULL_OFFSET,
+                ZcullAllocation::Dedicated as u32,
+            )?;
             self.poll_info(&mut data, 28)?;
             data.write_u64(3144, self.events.engine as u64)?;
             data.write_u64(3152, self.events.adapter as u64)?;
             data.write_u64(3160, u64::MAX)?;
         } else {
-            data.write_u32(20, 0x0001_400c)?;
+            data.write_u32(
+                NvidiaWddmLayout::VIRTUAL_CONTEXT_FLAGS_OFFSET,
+                NvidiaWddmLayout::VIRTUAL_CONTEXT_GPUVA_FLAGS
+                    | ((ZcullAllocation::Dedicated as u32)
+                        << NvidiaWddmLayout::VIRTUAL_CONTEXT_ZCULL_SHIFT),
+            )?;
             data.write_u32(28, 2048)?;
             data.write_u32(32, self.context_id)?;
             data.write_u32(36, 12288)?;
-            self.poll_info(&mut data, Nvgl61692Layout::POLL_INFO_OFFSET)?;
+            self.poll_info(&mut data, NvidiaWddmLayout::POLL_INFO_OFFSET)?;
             data.write_u64(3521, self.events.engine as u64)?;
             data.write_u64(3529, self.events.adapter as u64)?;
             data.write_u64(3537, u64::MAX)?;
@@ -342,7 +367,7 @@ unsafe impl NvidiaAbi for Nvgl61692Abi {
         _context: &[u8],
         subcontext_id: u8,
     ) -> Result<PrivateData> {
-        let header = Nvgl61692Layout::expected(PrivateRecord::HardwareQueue);
+        let header = NvidiaWddmLayout::expected(PrivateRecord::HardwareQueue);
         let mut data = PrivateData::zeroed(header.size as usize)?;
         header.write(&mut data)?;
         let flags = match self.node.node_type {

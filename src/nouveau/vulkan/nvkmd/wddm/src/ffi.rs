@@ -23,6 +23,32 @@ pub struct AdapterInfo {
 struct FfiCall;
 
 #[no_mangle]
+pub unsafe extern "C" fn nvkmd_wddm_nvidia_tiled_memory_create(
+    device: *const Device,
+    size: u64,
+    alignment: u64,
+    pte_kind: u8,
+    tile_mode: u16,
+    memory: *mut *mut Memory,
+    page_kind: *mut u32,
+) -> i32 {
+    FfiCall::result(|| unsafe {
+        let out = FfiCall::object_mut(memory)?;
+        let page_kind = FfiCall::object_mut(page_kind)?;
+        let (memory, kind) = Memory::nvidia_tiled(
+            FfiCall::object(device)?,
+            size,
+            alignment,
+            pte_kind,
+            tile_mode,
+        )?;
+        *page_kind = kind;
+        *out = Box::into_raw(Box::new(memory));
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn nvkmd_wddm_nvidia_local_memory_create(
     device: *const Device,
     size: u64,

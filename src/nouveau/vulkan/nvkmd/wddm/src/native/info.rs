@@ -1,5 +1,80 @@
 use super::Device;
 use crate::error::{Error, ErrorKind, Result};
+use crate::nvidia::NvidiaWddmLayout;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ZcullInfo {
+    pub width_align_pixels: u32,
+    pub height_align_pixels: u32,
+    pub pixel_squares_by_aliquots: u32,
+    pub aliquot_total: u32,
+    pub region_byte_multiplier: u32,
+    pub region_header_size: u32,
+    pub subregion_header_size: u32,
+    pub subregion_count: u32,
+    pub subregion_width_align_pixels: u32,
+    pub subregion_height_align_pixels: u32,
+    pub ctxsw_size: u32,
+    pub ctxsw_align: u32,
+}
+
+impl ZcullInfo {
+    const PIXELS_PER_TPC: u32 = 16;
+    const REGION_HEIGHT_ALIGNMENT: u32 = 32;
+    const SUBREGION_HEIGHT_ALIGNMENT: u32 = 64;
+    const MAX_SUBREGIONS: u32 = 16;
+
+    fn query(bytes: &[u8], tpc_count: u32) -> Self {
+        let start = NvidiaWddmLayout::QUERY_ZCULL_INFO_OFFSET;
+        let Some(wire) = bytes.get(start..start + std::mem::size_of::<Self>())
+        else {
+            return Self::default();
+        };
+        let fields = std::array::from_fn(|index| {
+            let offset = index * std::mem::size_of::<u32>();
+            u32::from_le_bytes(wire[offset..offset + 4].try_into().unwrap())
+        });
+        let [ctxsw_size, ctxsw_align, width_align_pixels, height_align_pixels, pixel_squares_by_aliquots, aliquot_total, region_byte_multiplier, region_header_size, subregion_header_size, subregion_count, subregion_width_align_pixels, subregion_height_align_pixels] =
+            fields;
+        let value = Self {
+            width_align_pixels,
+            height_align_pixels,
+            pixel_squares_by_aliquots,
+            aliquot_total,
+            region_byte_multiplier,
+            region_header_size,
+            subregion_header_size,
+            subregion_count,
+            subregion_width_align_pixels,
+            subregion_height_align_pixels,
+            ctxsw_size,
+            ctxsw_align,
+        };
+        let storage_size = aliquot_total
+            .checked_mul(region_byte_multiplier)
+            .and_then(|size| size.checked_add(region_header_size))
+            .and_then(|size| size.checked_add(subregion_header_size));
+        if fields.iter().all(|field| *field != 0)
+            && width_align_pixels == tpc_count * Self::PIXELS_PER_TPC
+            && height_align_pixels == Self::REGION_HEIGHT_ALIGNMENT
+            && aliquot_total <= u16::MAX.into()
+            && subregion_count <= Self::MAX_SUBREGIONS
+            && subregion_width_align_pixels == width_align_pixels
+            && subregion_height_align_pixels == Self::SUBREGION_HEIGHT_ALIGNMENT
+            && ctxsw_align.is_power_of_two()
+            && storage_size.is_some_and(|size| size <= ctxsw_size)
+        {
+            value
+        } else {
+            Self::default()
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.ctxsw_size != 0
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -24,9 +99,16 @@ pub struct DeviceInfo {
     pub cls_gpfifo: u32,
     pub device_name: [u8; 64],
     pub chipset_name: [u8; 16],
+    pub zcull_info: ZcullInfo,
 }
 
 impl DeviceInfo {
+    const IDENTITY_VALID: u64 = 1 << 0;
+    const CLASSES_VALID: u64 = 1 << 1;
+    const TOPOLOGY_VALID: u64 = 1 << 2;
+    const MEMORY_VALID: u64 = 1 << 3;
+    const ZCULL_VALID: u64 = 1 << 4;
+
     pub fn query(device: &Device) -> Result<Self> {
         device.0.ready()?;
         let adapter = device.adapter();
@@ -99,8 +181,16 @@ impl DeviceInfo {
         device_name[..length].copy_from_slice(&name[..length]);
         let mut chipset_name = [0u8; 16];
         chipset_name[..5].copy_from_slice(b"GB203");
+        let zcull_info = ZcullInfo::query(bytes, tpc_count);
+        let mut valid_fields = Self::IDENTITY_VALID
+            | Self::CLASSES_VALID
+            | Self::TOPOLOGY_VALID
+            | Self::MEMORY_VALID;
+        if zcull_info.is_valid() {
+            valid_fields |= Self::ZCULL_VALID;
+        }
         Ok(Self {
-            valid_fields: 15,
+            valid_fields,
             vram_size: adapter.segment_sizes()?.0,
             bar_size: 0,
             vendor_id: adapter.identity().vendor_id,
@@ -120,6 +210,7 @@ impl DeviceInfo {
             cls_gpfifo: class(0xca6f)?,
             device_name,
             chipset_name,
+            zcull_info,
         })
     }
 }

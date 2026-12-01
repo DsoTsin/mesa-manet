@@ -211,16 +211,17 @@ impl Adapter {
         &self.identity
     }
     pub fn query_nvidia_61692(&self) -> Result<crate::nvidia::Nvgl61692Query> {
-        use crate::nvidia::{Nvgl61692Layout, Nvgl61692Query};
+        use crate::nvidia::{Nvgl61692Query, NvidiaWddmLayout};
         if self.identity.vendor_id != 0x10de
-            || self.identity.driver_version != Nvgl61692Layout::DRIVER_VERSION
+            || self.identity.driver_version
+                != crate::native::Nvgl61692Abi::DRIVER_VERSION
         {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "NVIDIA adapter query profile",
             ));
         }
-        let mut data = Nvgl61692Layout::query_request()?;
+        let mut data = NvidiaWddmLayout::query_request()?;
         unsafe {
             self.query_private(&mut data)?;
         }

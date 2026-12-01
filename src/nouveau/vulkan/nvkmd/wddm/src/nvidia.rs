@@ -61,7 +61,55 @@ pub enum PrivateRecord {
     HardwareQueue,
 }
 
-pub struct Nvgl61692Layout;
+pub struct NvidiaWddmLayout;
+
+impl NvidiaWddmLayout {
+    pub const ALLOCATION_SIZE_B: usize = 586;
+    pub const ALLOCATION_FLAGS_OFFSET: usize = 16;
+    pub const ALLOCATION_RESOURCE_WIDTH_OFFSET: usize = 48;
+    pub const ALLOCATION_RESOURCE_HEIGHT_OFFSET: usize = 52;
+    pub const ALLOCATION_VIDPN_SOURCE_ID_OFFSET: usize = 72;
+    pub const ALLOCATION_HEIGHT_OFFSET: usize = 106;
+    pub const ALLOCATION_BYTES_PER_PIXEL_OFFSET: usize = 110;
+    pub const ALLOCATION_READ_HEAPS_OFFSET: usize = 114;
+    pub const ALLOCATION_WRITE_HEAPS_OFFSET: usize = 118;
+    pub const ALLOCATION_PREFERRED_HEAP_OFFSET: usize = 122;
+    pub const ALLOCATION_ENGINE_AFFINITY_OFFSET: usize = 146;
+    pub const ALLOCATION_RESTRICTED_VA_END_OFFSET: usize = 162;
+    pub const ALLOCATION_OS32_FLAGS_OFFSET: usize = 190;
+    pub const ALLOCATION_OS32_WIDTH_OFFSET: usize = 194;
+    pub const ALLOCATION_OS32_HEIGHT_OFFSET: usize = 198;
+    pub const ALLOCATION_OS32_SIZE_OFFSET: usize = 206;
+    pub const ALLOCATION_OS32_ATTR_OFFSET: usize = 222;
+    pub const ALLOCATION_OS32_ENABLED_OFFSET: usize = 238;
+    pub const ALLOCATION_OS32_RANGE_END_OFFSET: usize = 246;
+    pub const ALLOCATION_OS32_DEVICE_HANDLE_OFFSET: usize = 258;
+    pub const ALLOCATION_OS32_ATTR2_OFFSET: usize = 266;
+    pub const ALLOCATION_SIZE64_OFFSET: usize = 278;
+    pub const ALLOCATION_HW_ATTR_OFFSET: usize = 286;
+    pub const ALLOCATION_HW_ATTR2_OFFSET: usize = 290;
+    pub const ALLOCATION_BLOCK_COUNT_X_OFFSET: usize = 306;
+    pub const ALLOCATION_BLOCK_COUNT_Y_OFFSET: usize = 310;
+    pub const ALLOCATION_BLOCK_COUNT_Z_OFFSET: usize = 314;
+    pub const ALLOCATION_PAGE_KIND_OFFSET: usize = 430;
+    pub const QUERY_ZCULL_INFO_OFFSET: usize = 26499;
+    pub const PTE_KIND_GENERIC_MEMORY: u8 = 0x06;
+    pub const PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE: u8 = 0x08;
+    pub const MEMORY_PAGE_SIZE_B: u64 = 1 << 12;
+    pub const COMPRESSED_MEMORY_ALIGNMENT_B: u64 = 1 << 16;
+    pub const BLACKWELL_TILE_MODE_MASK: u16 = (7 << 4) | (7 << 8);
+    pub const MEMORY_PROFILE_DEVICE_ID: u32 = 0x2c58;
+    pub const HEAP_VID: u32 = 1;
+    pub const HEAP_CACHED: u32 = 64;
+    pub const LOCAL_BUFFER_FLAGS: u64 = 0x0004_0000_0220_0800;
+    pub const HOST_BUFFER_FLAGS: u64 = 0x0004_0004_0300_0000;
+    pub const LOCAL_BUFFER_OS32_FLAGS: u32 = 0x0200_8000;
+    pub const HOST_BUFFER_OS32_FLAGS: u32 = 0x0200_0008;
+    pub const OS32_ATTR_COMPR_MASK: u32 = 3 << 12;
+    pub const OS32_ATTR_COMPR_REQUIRED: u32 = 1 << 12;
+    pub const OS32_ATTR2_GPU_CACHEABLE_YES: u32 = 1 << 2;
+    pub const OS32_ATTR2_ZBC_PREFER_NO_ZBC: u32 = 1;
+}
 
 pub struct InlineSubmit;
 
@@ -181,8 +229,7 @@ impl InlineSubmit {
     }
 }
 
-impl Nvgl61692Layout {
-    pub const DRIVER_VERSION: u64 = 0x0020_0000_0010_069c;
+impl NvidiaWddmLayout {
     pub const POLL_INFO_OFFSET: usize = 296;
     pub const CHANNEL_INFO_OFFSET: usize = 3440;
     pub const CONTEXT_REFLECTED_SKED_OFFSET: usize = 3472;
@@ -268,7 +315,7 @@ impl Nvgl61692Query {
     pub fn parse(payload: PrivateData) -> Result<Self> {
         let header = PrivateHeader::parse(payload.as_bytes())?;
         if header.version >> 16 != 1
-            || header.size != Nvgl61692Layout::QUERY_SIZE as u32
+            || header.size != NvidiaWddmLayout::QUERY_SIZE as u32
             || header.caller == 0
         {
             return Err(Error::new(
@@ -293,7 +340,7 @@ impl Nvgl61692Query {
                     .map_err(|_| Error::new(ErrorKind::Invalid, "QAI word"))?,
             ))
         };
-        let count = word(Nvgl61692Layout::QUERY_NODE_COUNT_OFFSET)?;
+        let count = word(NvidiaWddmLayout::QUERY_NODE_COUNT_OFFSET)?;
         if word(28)? == u32::MAX {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -305,8 +352,8 @@ impl Nvgl61692Query {
         }
         let mut nodes = Vec::with_capacity(count as usize);
         for ordinal in 0..count {
-            let offset = Nvgl61692Layout::QUERY_NODE_OFFSET
-                + ordinal as usize * Nvgl61692Layout::NODE_STRIDE;
+            let offset = NvidiaWddmLayout::QUERY_NODE_OFFSET
+                + ordinal as usize * NvidiaWddmLayout::NODE_STRIDE;
             let flags =
                 [word(offset + 4)?, word(offset + 8)?, word(offset + 12)?];
             if flags.iter().any(|v| *v > 1) {

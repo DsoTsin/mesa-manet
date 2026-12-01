@@ -1,6 +1,7 @@
 use super::{device::DeviceInner, sync::PagingValue, Device, FencePoint};
 use crate::contract::{ByteRange, MemoryRequest};
 use crate::error::{Error, ErrorKind, Result};
+use crate::nvidia::{NvidiaWddmLayout as Layout, PrivateRecord};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{
@@ -20,7 +21,14 @@ struct AllocationDump {
 
 impl AllocationDump {
     fn begin(size: u64, private: &[u8]) -> Option<Self> {
-        if size != 65536 || private.len() != 586 {
+        let attr_offset = Layout::ALLOCATION_OS32_ATTR_OFFSET;
+        if private.len() != Layout::ALLOCATION_SIZE_B
+            || (size != Layout::COMPRESSED_MEMORY_ALIGNMENT_B
+                && u32::from_le_bytes(
+                    private[attr_offset..attr_offset + 4].try_into().ok()?,
+                ) & Layout::OS32_ATTR_COMPR_MASK
+                    == 0)
+        {
             return None;
         }
         static DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -48,8 +56,15 @@ impl AllocationDump {
             u32::from_le_bytes(private[offset..offset + 4].try_into().unwrap())
         };
         let metadata = format!(
-            "{{\"repository_policy_marker\":\"biblioklept\",\"ntstatus\":{status},\"ntstatus_hex\":\"0x{:08x}\",\"size\":{},\"kind\":{},\"read_heaps\":{},\"write_heaps\":{},\"preferred_heap\":{}}}",
-            status as u32, self.size, word(430), word(114), word(118), word(122),
+            "{{\"repository_policy_marker\":\"biblioklept\",\"ntstatus\":{status},\"ntstatus_hex\":\"0x{:08x}\",\"size\":{},\"allocated_size\":{},\"kind\":{},\"attr\":{},\"attr2\":{},\"read_heaps\":{},\"write_heaps\":{},\"preferred_heap\":{}}}",
+            status as u32, self.size,
+            u64::from_le_bytes(private[Layout::ALLOCATION_OS32_SIZE_OFFSET..Layout::ALLOCATION_OS32_SIZE_OFFSET + 8].try_into().unwrap()),
+            word(Layout::ALLOCATION_PAGE_KIND_OFFSET),
+            word(Layout::ALLOCATION_OS32_ATTR_OFFSET),
+            word(Layout::ALLOCATION_OS32_ATTR2_OFFSET),
+            word(Layout::ALLOCATION_READ_HEAPS_OFFSET),
+            word(Layout::ALLOCATION_WRITE_HEAPS_OFFSET),
+            word(Layout::ALLOCATION_PREFERRED_HEAP_OFFSET),
         );
         let _ = std::fs::write(self.path.with_extension("json"), metadata);
     }
@@ -125,60 +140,73 @@ impl Memory {
         size: u64,
         local: bool,
     ) -> Result<crate::abi::PrivateData> {
-        ByteRange::new(0, size, size, 4096)?;
+        ByteRange::new(0, size, size, Layout::MEMORY_PAGE_SIZE_B)?;
         let identity = device.adapter().identity();
-        if identity.device_id != 0x2c58 || size > u64::from(u32::MAX) {
+        if identity.device_id != Layout::MEMORY_PROFILE_DEVICE_ID
+            || size > u64::from(u32::MAX)
+        {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "NVIDIA buffer profile",
             ));
         }
         let unique_id = device.nvidia_unique_id()?;
-        let mut private = crate::abi::PrivateData::zeroed(586)?;
-        crate::nvidia::PrivateHeader {
-            version: 0x10004,
-            size: 586,
-            caller: crate::nvidia::PrivateHeader::NVGL,
-        }
-        .write(&mut private)?;
+        let mut private =
+            crate::abi::PrivateData::zeroed(Layout::ALLOCATION_SIZE_B)?;
+        Layout::expected(PrivateRecord::Allocation).write(&mut private)?;
         private.write_u64(
-            16,
+            Layout::ALLOCATION_FLAGS_OFFSET,
             if local {
-                0x0004000002200800
+                Layout::LOCAL_BUFFER_FLAGS
             } else {
-                0x0004000403000000
+                Layout::HOST_BUFFER_FLAGS
             },
         )?;
-        let heap = if local { 1 } else { 64 };
+        let heap = if local {
+            Layout::HEAP_VID
+        } else {
+            Layout::HEAP_CACHED
+        };
         for (offset, value) in [
-            (48, size as u32),
-            (52, 1),
-            (106, 1),
-            (110, 1),
-            (114, heap),
-            (118, heap),
-            (122, heap),
-            (190, if local { 0x02008000 } else { 0x02000008 }),
-            (194, size as u32),
-            (198, 1),
-            (238, 1),
-            (306, 1),
-            (310, 1),
-            (314, 1),
+            (Layout::ALLOCATION_RESOURCE_WIDTH_OFFSET, size as u32),
+            (Layout::ALLOCATION_RESOURCE_HEIGHT_OFFSET, 1),
+            (Layout::ALLOCATION_HEIGHT_OFFSET, 1),
+            (Layout::ALLOCATION_BYTES_PER_PIXEL_OFFSET, 1),
+            (Layout::ALLOCATION_READ_HEAPS_OFFSET, heap),
+            (Layout::ALLOCATION_WRITE_HEAPS_OFFSET, heap),
+            (Layout::ALLOCATION_PREFERRED_HEAP_OFFSET, heap),
+            (
+                Layout::ALLOCATION_OS32_FLAGS_OFFSET,
+                if local {
+                    Layout::LOCAL_BUFFER_OS32_FLAGS
+                } else {
+                    Layout::HOST_BUFFER_OS32_FLAGS
+                },
+            ),
+            (Layout::ALLOCATION_OS32_WIDTH_OFFSET, size as u32),
+            (Layout::ALLOCATION_OS32_HEIGHT_OFFSET, 1),
+            (Layout::ALLOCATION_OS32_ENABLED_OFFSET, 1),
+            (Layout::ALLOCATION_BLOCK_COUNT_X_OFFSET, 1),
+            (Layout::ALLOCATION_BLOCK_COUNT_Y_OFFSET, 1),
+            (Layout::ALLOCATION_BLOCK_COUNT_Z_OFFSET, 1),
         ] {
             private.write_u32(offset, value)?;
         }
         for (offset, value) in [
-            (162, if local { 0 } else { u64::MAX }),
-            (206, size),
-            (246, u64::MAX),
-            (258, unique_id),
-            (278, size),
+            (
+                Layout::ALLOCATION_RESTRICTED_VA_END_OFFSET,
+                if local { 0 } else { u64::MAX },
+            ),
+            (Layout::ALLOCATION_OS32_SIZE_OFFSET, size),
+            (Layout::ALLOCATION_OS32_RANGE_END_OFFSET, u64::MAX),
+            (Layout::ALLOCATION_OS32_DEVICE_HANDLE_OFFSET, unique_id),
+            (Layout::ALLOCATION_SIZE64_OFFSET, size),
         ] {
             private.write_u64(offset, value)?;
         }
         if local {
-            private.as_bytes_mut()[146..148]
+            private.as_bytes_mut()[Layout::ALLOCATION_ENGINE_AFFINITY_OFFSET
+                ..Layout::ALLOCATION_ENGINE_AFFINITY_OFFSET + 2]
                 .copy_from_slice(&1u16.to_le_bytes());
         }
         Ok(private)
@@ -188,11 +216,14 @@ impl Memory {
         let mut private = Self::nvidia_buffer_private(device, size, false)?;
         let memory = Self::presentation_host(device, size, &mut private)?;
         let kind = u32::from_le_bytes(
-            private.as_bytes()[430..434].try_into().map_err(|_| {
-                Error::new(ErrorKind::Invalid, "NVIDIA buffer kind")
-            })?,
+            private.as_bytes()[Layout::ALLOCATION_PAGE_KIND_OFFSET
+                ..Layout::ALLOCATION_PAGE_KIND_OFFSET + 4]
+                .try_into()
+                .map_err(|_| {
+                    Error::new(ErrorKind::Invalid, "NVIDIA buffer kind")
+                })?,
         );
-        if kind != 6 {
+        if kind != u32::from(Layout::PTE_KIND_GENERIC_MEMORY) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "NVIDIA generic-memory allocation reply",
@@ -211,18 +242,94 @@ impl Memory {
             )
         };
         let allocated_size = u64::from_le_bytes(
-            private.as_bytes()[206..214].try_into().unwrap(),
+            private.as_bytes()[Layout::ALLOCATION_OS32_SIZE_OFFSET
+                ..Layout::ALLOCATION_OS32_SIZE_OFFSET + 8]
+                .try_into()
+                .unwrap(),
         );
-        let kind = word(430);
-        if kind != 6
-            || word(114) != 1
-            || word(118) != 1
-            || word(122) != 1
+        let kind = word(Layout::ALLOCATION_PAGE_KIND_OFFSET);
+        if kind != u32::from(Layout::PTE_KIND_GENERIC_MEMORY)
+            || word(Layout::ALLOCATION_READ_HEAPS_OFFSET) != Layout::HEAP_VID
+            || word(Layout::ALLOCATION_WRITE_HEAPS_OFFSET) != Layout::HEAP_VID
+            || word(Layout::ALLOCATION_PREFERRED_HEAP_OFFSET)
+                != Layout::HEAP_VID
             || allocated_size < size
         {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "NVIDIA local-memory allocation reply",
+            ));
+        }
+        Ok((memory, kind))
+    }
+
+    pub fn nvidia_tiled(
+        device: &Device,
+        size: u64,
+        alignment: u64,
+        pte_kind: u8,
+        tile_mode: u16,
+    ) -> Result<(Self, u32)> {
+        let min_alignment =
+            if pte_kind == Layout::PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE {
+                Layout::COMPRESSED_MEMORY_ALIGNMENT_B
+            } else {
+                Layout::MEMORY_PAGE_SIZE_B
+            };
+        if device.adapter().identity().driver_version
+            != crate::native::Nvgl61692Abi::DRIVER_VERSION
+            || !alignment.is_power_of_two()
+            || alignment < min_alignment
+            || size % alignment != 0
+            || !matches!(
+                pte_kind,
+                Layout::PTE_KIND_GENERIC_MEMORY
+                    | Layout::PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE
+            )
+            || tile_mode & !Layout::BLACKWELL_TILE_MODE_MASK != 0
+        {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "NVIDIA tiled-memory profile",
+            ));
+        }
+        if pte_kind == Layout::PTE_KIND_GENERIC_MEMORY {
+            return Self::nvidia_local(device, size);
+        }
+        let mut private = Self::nvidia_buffer_private(device, size, true)?;
+        for offset in [
+            Layout::ALLOCATION_OS32_ATTR_OFFSET,
+            Layout::ALLOCATION_HW_ATTR_OFFSET,
+        ] {
+            private.write_u32(offset, Layout::OS32_ATTR_COMPR_REQUIRED)?;
+        }
+        for offset in [
+            Layout::ALLOCATION_OS32_ATTR2_OFFSET,
+            Layout::ALLOCATION_HW_ATTR2_OFFSET,
+        ] {
+            private.write_u32(
+                offset,
+                Layout::OS32_ATTR2_GPU_CACHEABLE_YES
+                    | Layout::OS32_ATTR2_ZBC_PREFER_NO_ZBC,
+            )?;
+        }
+        let memory =
+            Self::private_allocation(device, size, &mut private, None)?;
+        let allocated_size =
+            private.read_u64(Layout::ALLOCATION_OS32_SIZE_OFFSET)?;
+        let kind = private.read_u32(Layout::ALLOCATION_PAGE_KIND_OFFSET)?;
+        if kind != u32::from(pte_kind)
+            || private.read_u32(Layout::ALLOCATION_READ_HEAPS_OFFSET)?
+                != Layout::HEAP_VID
+            || private.read_u32(Layout::ALLOCATION_WRITE_HEAPS_OFFSET)?
+                != Layout::HEAP_VID
+            || private.read_u32(Layout::ALLOCATION_PREFERRED_HEAP_OFFSET)?
+                != Layout::HEAP_VID
+            || allocated_size < size
+        {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "NVIDIA compressed-memory allocation reply",
             ));
         }
         Ok((memory, kind))
@@ -251,9 +358,12 @@ impl Memory {
             pPrivateDriverData: private.as_bytes_mut().as_mut_ptr().cast(),
             PrivateDriverDataSize: private.len_u32(),
             VidPnSourceId: u32::from_le_bytes(
-                private.as_bytes()[72..76].try_into().map_err(|_| {
-                    Error::new(ErrorKind::Invalid, "presentation source ID")
-                })?,
+                private.as_bytes()[Layout::ALLOCATION_VIDPN_SOURCE_ID_OFFSET
+                    ..Layout::ALLOCATION_VIDPN_SOURCE_ID_OFFSET + 4]
+                    .try_into()
+                    .map_err(|_| {
+                        Error::new(ErrorKind::Invalid, "presentation source ID")
+                    })?,
             ),
             ..Default::default()
         };

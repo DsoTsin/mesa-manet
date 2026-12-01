@@ -1154,7 +1154,11 @@ get_depth_stencil_plane_params(struct nvk_image_view *iview,
 static struct nvk_zcull_plane*
 nvk_get_zcull_plane(struct nvk_rendering_state *render) {
    if (render->depth_att.iview) {
-      struct nvk_image *img = (struct nvk_image*) render->depth_att.iview->vk.image;
+      const struct vk_image_view *iview = &render->depth_att.iview->vk;
+      if (iview->base_mip_level != 0 || iview->base_array_layer != 0 ||
+          render->layer_count != 1 || render->view_mask != 0)
+         return NULL;
+      struct nvk_image *img = (struct nvk_image*) iview->image;
       if (img->zcull.nil.size_B > 0) {
          return &img->zcull;
       }
@@ -1506,7 +1510,7 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    /* TODO: zcull for depth-stencil */
    struct nvk_zcull_plane *zcull_plane = nvk_get_zcull_plane(render);
-   bool use_zcull = pdev->info.has_zcull_info &&
+   bool use_zcull = pdev->info.has_zcull_info && layer_count == 1 &&
       pRenderingInfo->pDepthAttachment != NULL &&
       pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
       pRenderingInfo->pDepthAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_NONE &&

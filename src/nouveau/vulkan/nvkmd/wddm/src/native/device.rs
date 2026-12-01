@@ -142,7 +142,7 @@ impl Device {
         let identity = self.adapter().identity();
         if identity.vendor_id != 0x10de
             || identity.driver_version
-                != crate::nvidia::Nvgl61692Layout::DRIVER_VERSION
+                != crate::native::Nvgl61692Abi::DRIVER_VERSION
         {
             return Err(Error::new(
                 ErrorKind::Unsupported,
